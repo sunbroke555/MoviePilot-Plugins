@@ -1,15 +1,18 @@
-"""Remove V2 downloader tasks only after their files have been safely organized."""
+"""Remove MoviePilot V2/V3 downloader tasks after their media files have been safely organized."""
 
+import math
+import os
 import threading
 import time
 from datetime import datetime
-from pathlib import PurePosixPath
-from typing import Any, Dict, List, Tuple
+from pathlib import Path, PurePosixPath
+from typing import Any, Dict, List, Optional, Tuple
 from uuid import uuid4
 
 from apscheduler.triggers.interval import IntervalTrigger
 from fastapi import Depends
 
+from app.core.config import settings
 from app.core.event import Event, eventmanager
 from app.db.downloadhistory_oper import DownloadHistoryOper
 from app.db.transferhistory_oper import TransferHistoryOper
@@ -18,18 +21,17 @@ from app.helper.downloader import DownloaderHelper
 from app.log import logger
 from app.plugins import _PluginBase
 from app.schemas.types import EventType
-from app.core.config import settings
 
-from .safety import inspect_candidate
+from .safety import _file_map, _path, _value, inspect_candidate
 
 
 class TransferSeedCleaner(_PluginBase):
-    """Queue transfer events, then verify the whole torrent before cleanup."""
+    """Queue transfer events and sweep completed torrents before cleanup."""
 
     plugin_name = "整理后清理做种"
     plugin_desc = "确认整种已安全入库后，删除下载器任务和下载文件。"
     plugin_icon = "https://raw.githubusercontent.com/jxxghp/MoviePilot-Plugins/main/icons/clean.png"
-    plugin_version = "1.3.5"
+    plugin_version = "1.4.0"
     plugin_author = "sunbroke555"
     author_url = "https://github.com/sunbroke555"
     plugin_config_prefix = "transferseedcleaner_"
@@ -99,7 +101,7 @@ class TransferSeedCleaner(_PluginBase):
         return self.scan_pending()
 
     def get_service(self) -> List[Dict[str, Any]]:
-        """Ask MoviePilot to recheck queued torrents at a fixed interval."""
+        """Ask MoviePilot to recheck queued and completed torrents at a fixed interval."""
         if not self._enabled:
             return []
         return [{
@@ -111,7 +113,7 @@ class TransferSeedCleaner(_PluginBase):
         }]
 
     def get_form(self) -> Tuple[List[dict], Dict[str, Any]]:
-        """Present deletion and timing choices in MoviePilot's V2 form format."""
+        """Present deletion and timing choices in MoviePilot's V2/V3 form format."""
         try:
             downloader_options = [
                 {"title": name, "value": name}
@@ -173,7 +175,7 @@ class TransferSeedCleaner(_PluginBase):
                                 {"component": "VTextField", "props": {
                                     "model": "interval_minutes", "label": "自动清理间隔（分钟）",
                                     "type": "number", "min": 1, "max": 1440,
-                                    "hint": "每隔多久检查一次待处理种子；满足条件时执行清理。",
+                                    "hint": "每隔多久检查一次待处理及已整理完成的种子；满足条件时执行清理。",
                                     "persistent-hint": True,
                                 }},
                             ]},
@@ -205,8 +207,7 @@ class TransferSeedCleaner(_PluginBase):
             if "organized_names" not in item:
                 item["organized_names"] = self._history_organized_names(item) or []
         running = self._scan_lock.locked()
-        can_run = (self._enabled and not running
-                   and any(item["downloader"] in self._downloaders for item in pending))
+        can_run = self._enabled and not running and bool(self._downloaders)
         page = [{
             "component": "div",
             "props": {"class": "d-flex align-center flex-wrap mb-3", "style": "gap: 12px;"},
@@ -223,7 +224,7 @@ class TransferSeedCleaner(_PluginBase):
                 "component": "span", "props": {"class": "text-body-2 text-medium-emphasis"},
                 "text": "正在检查待处理种子…" if running else (
                     "预览不删除种子和文件；已不存在的任务会移出待处理。" if self._dry_run
-                    else "立即检查待处理列表，并清理符合条件的种子。"
+                    else "立即检查待处理及已整理完成的种子，并清理符合条件的任务。"
                 ),
             }],
         }, {
@@ -246,7 +247,7 @@ class TransferSeedCleaner(_PluginBase):
         return page
 
     def _record_tabs(self, history: List[dict], pending: List[dict]) -> dict:
-        # V2 PageRender does not bind shared models between VTabs and VWindow.
+        # PageRender does not bind shared models between VTabs and VWindow.
         # Native radio controls keep these two views local, keyboard-accessible,
         # and independent of plugin configuration or API calls.
         group = f"transferseedcleaner-tabs-{uuid4().hex}"
@@ -384,7 +385,8 @@ class TransferSeedCleaner(_PluginBase):
             histories = TransferHistoryOper().list_by_hash(item["hash"]) or []
             latest = {}
             for history in histories:
-                if getattr(history, "downloader", None) != item["downloader"]:
+                recorded_dl = getattr(history, "downloader", None)
+                if recorded_dl and recorded_dl != item["downloader"]:
                     continue
                 recorded_hash = getattr(history, "download_hash", None)
                 if recorded_hash and str(recorded_hash).lower() != item["hash"].lower():
@@ -463,12 +465,14 @@ class TransferSeedCleaner(_PluginBase):
         """Remember the torrent; deleting in a per-file event would be premature."""
         if not self._enabled:
             return
-        data = event.event_data or {}
-        transferinfo = data.get("transferinfo")
-        if not transferinfo or not getattr(transferinfo, "success", False):
+        data = event.event_data
+        if not data:
             return
-        downloader = str(data.get("downloader") or "").strip()
-        download_hash = str(data.get("download_hash") or "").strip()
+        transferinfo = _value(data, "transferinfo")
+        if not transferinfo or not _value(transferinfo, "success", False):
+            return
+        downloader = str(_value(data, "downloader") or "").strip()
+        download_hash = str(_value(data, "download_hash") or "").strip()
         if not downloader or downloader not in self._downloaders or not download_hash:
             return
         identity = {"downloader": downloader, "hash": download_hash}
@@ -502,13 +506,25 @@ class TransferSeedCleaner(_PluginBase):
             pending = self._load_pending()
             for current in pending:
                 if (current["downloader"] == item["downloader"]
-                        and current["hash"].lower() == item["hash"].lower()
-                        and current.get("last_event") == item.get("last_event")):
-                    if current.get("reason") != reason:
-                        current["reason"] = reason
-                        self.save_data("pending", pending)
-                        logger.info(f"整理后清理做种 {self._task_label(current)}：{reason}")
+                        and current["hash"].lower() == item["hash"].lower()):
+                    if current.get("last_event") == item.get("last_event"):
+                        if current.get("reason") != reason:
+                            current["reason"] = reason
+                            self.save_data("pending", pending)
+                            logger.info(f"整理后清理做种 {self._task_label(current)}：{reason}")
                     return
+            if item.get("_discovered"):
+                entry = {
+                    "downloader": item["downloader"],
+                    "hash": item["hash"],
+                    "name": item.get("name") or "",
+                    "organized_names": list(item.get("organized_names") or []),
+                    "last_event": item["last_event"],
+                    "reason": reason,
+                }
+                pending.append(entry)
+                self.save_data("pending", pending)
+                logger.info(f"整理后清理做种 {self._task_label(entry)}：{reason}")
 
     def _record_deleted(self, item: dict, missing_targets=()):
         """Remove finished work and retain a short audit trail."""
@@ -581,7 +597,7 @@ class TransferSeedCleaner(_PluginBase):
         return matches[0] if len(matches) == 1 else None
 
     def _inventory_hashes(self):
-        """Get a successful raw snapshot from every configured downloader."""
+        """Get a successful raw snapshot from every enabled configured downloader."""
         helper = DownloaderHelper()
         configs = helper.get_configs()
         services = helper.get_services()
@@ -589,7 +605,13 @@ class TransferSeedCleaner(_PluginBase):
             return None
         identities = set()
         service_types = {}
-        for name in configs:
+        enabled_names = [
+            name for name, cfg in configs.items()
+            if getattr(cfg, "enabled", True) is not False
+        ]
+        if not enabled_names:
+            return None
+        for name in enabled_names:
             service = services.get(name)
             if not service or service.instance.is_inactive():
                 logger.warning(f"整理后清理做种：下载器 {name} 不可用，本轮不删除")
@@ -631,14 +653,153 @@ class TransferSeedCleaner(_PluginBase):
             return None
         return all_torrents, service_types
 
-    def _inspect_pending(self, item, all_torrents, download_oper, transfer_oper):
-        """Re-read file and history evidence for one queued torrent."""
-        torrent = self._matching_torrent(all_torrents, item)
-        torrent_files = self.chain.torrent_files(
-            tid=item["hash"], downloader=item["downloader"]
-        ) if torrent else None
+    @staticmethod
+    def _lookup_transfer_by_src(transfer_oper: Any, source: str) -> List[Any]:
+        """Look up transfer records by source path across V2 and V3 oper APIs."""
+        records: List[Any] = []
+        if hasattr(transfer_oper, "get_by_src"):
+            try:
+                record = transfer_oper.get_by_src(source)
+                if record is not None:
+                    records.append(record)
+            except Exception as error:
+                logger.debug(f"整理后清理做种：按源路径查询整理记录失败（{source}）：{error}")
+        if hasattr(transfer_oper, "list_success_by_src"):
+            try:
+                extra = transfer_oper.list_success_by_src(source) or []
+                records.extend(extra)
+            except Exception as error:
+                logger.debug(f"整理后清理做种：按源路径查询成功整理记录失败（{source}）：{error}")
+        return records
+
+    def _get_torrent_files(self, download_hash: str, downloader: str):
+        torrent_files = self.chain.torrent_files(tid=download_hash, downloader=downloader)
         if torrent_files is not None and not isinstance(torrent_files, list):
             torrent_files = getattr(torrent_files, "data", None)
+        return torrent_files
+
+    @staticmethod
+    def _torrent_is_completed(torrent: Any) -> bool:
+        selected_completed = _value(torrent, "selected_completed")
+        if selected_completed is False:
+            return False
+        if selected_completed is True:
+            return True
+        raw_progress = _value(torrent, "progress")
+        if isinstance(raw_progress, bool):
+            return False
+        try:
+            progress = float(raw_progress if raw_progress is not None else 0)
+        except (TypeError, ValueError):
+            return False
+        return not math.isnan(progress) and progress >= 100
+
+    def _discover_organized_candidates(
+        self,
+        all_torrents: List[Any],
+        service_types: Dict[str, str],
+        existing_keys: set,
+        deleted_keys: set,
+        transfer_oper: Any,
+    ) -> List[dict]:
+        """Discover completed torrents that already have MoviePilot transfer records.
+
+        Uses database lookups only so unrelated seeding torrents do not trigger
+        extra downloader file-list requests.
+        """
+        discovered: List[dict] = []
+        media_exts = {str(ext).lower() for ext in settings.RMT_MEDIAEXT}
+        for torrent in all_torrents:
+            dl = getattr(torrent, "downloader", None)
+            raw_hash = str(getattr(torrent, "hash", "") or "").strip()
+            if not dl or not raw_hash or dl not in self._downloaders:
+                continue
+            if service_types.get(dl) not in ("qbittorrent", "transmission"):
+                continue
+            key = (dl, raw_hash.lower())
+            if key in existing_keys or key in deleted_keys:
+                continue
+            if not self._torrent_is_completed(torrent):
+                continue
+
+            matched_records: List[Any] = []
+            try:
+                by_hash = transfer_oper.list_by_hash(raw_hash) or []
+            except Exception:
+                by_hash = []
+            for rec in by_hash:
+                if not _value(rec, "status", False):
+                    continue
+                rec_dl = _value(rec, "downloader")
+                if rec_dl and rec_dl != dl:
+                    continue
+                rec_hash = _value(rec, "download_hash")
+                if not rec_hash or str(rec_hash).lower() != raw_hash.lower():
+                    continue
+                matched_records.append(rec)
+
+            if not matched_records:
+                content_path = _path(_value(torrent, "content_path") or _value(torrent, "path"))
+                if content_path:
+                    src_records: List[Any] = []
+                    if hasattr(transfer_oper, "list_success_by_src"):
+                        try:
+                            src_records.extend(
+                                transfer_oper.list_success_by_src(content_path, recursive=True) or []
+                            )
+                        except TypeError:
+                            try:
+                                src_records.extend(transfer_oper.list_success_by_src(content_path) or [])
+                            except Exception:
+                                pass
+                        except Exception:
+                            pass
+                    if not src_records and hasattr(transfer_oper, "get_by_src"):
+                        try:
+                            rec = transfer_oper.get_by_src(content_path)
+                            if rec is not None:
+                                src_records.append(rec)
+                        except Exception:
+                            pass
+                    for rec in src_records:
+                        if not _value(rec, "status", False):
+                            continue
+                        rec_dl = _value(rec, "downloader")
+                        if rec_dl and rec_dl != dl:
+                            continue
+                        rec_hash = _value(rec, "download_hash")
+                        if rec_hash and str(rec_hash).lower() != raw_hash.lower():
+                            continue
+                        matched_records.append(rec)
+
+            if not matched_records:
+                continue
+
+            dests = {
+                str(PurePosixPath(str(_value(h, "dest")).replace("\\", "/")))
+                for h in matched_records
+                if isinstance(_value(h, "dest"), str) and _value(h, "dest")
+                and PurePosixPath(str(_value(h, "dest")).replace("\\", "/")).suffix.lower() in media_exts
+            }
+            organized_names = [PurePosixPath(p).name for p in sorted(dests)]
+            title = getattr(torrent, "title", None)
+            name = title.strip() if isinstance(title, str) else ""
+            discovered.append({
+                "downloader": dl,
+                "hash": raw_hash,
+                "name": name or self._history_name({"downloader": dl, "hash": raw_hash}),
+                "organized_names": organized_names,
+                "last_event": time.time(),
+                "reason": self._waiting_reason,
+                "_discovered": True,
+            })
+            existing_keys.add(key)
+        return discovered
+
+    def _inspect_pending(self, item, all_torrents, download_oper, transfer_oper):
+        """Re-read file and history evidence for one queued or discovered torrent."""
+        torrent = self._matching_torrent(all_torrents, item)
+        torrent_files = self._get_torrent_files(item["hash"], item["downloader"]) if torrent else None
         return inspect_candidate(
             download_hash=item["hash"],
             downloader=item["downloader"],
@@ -650,11 +811,12 @@ class TransferSeedCleaner(_PluginBase):
             transfer_histories=transfer_oper.list_by_hash(item["hash"]),
             media_extensions=settings.RMT_MEDIAEXT,
             torrent_file_lookup=self.chain.torrent_files,
+            transfer_history_lookup=lambda src: self._lookup_transfer_by_src(transfer_oper, src),
             allow_missing_targets=self._allow_missing_targets,
         )
 
     def scan_pending(self) -> dict:
-        """Reconcile queued torrents and remove only candidates that pass every check."""
+        """Reconcile queued and completed organized torrents before cleanup."""
         result = {"success": True, "message": "检查完成", "checked": 0,
                   "deleted": 0, "removed": 0, "ready": 0, "retained": 0}
         if not self._enabled:
@@ -669,26 +831,42 @@ class TransferSeedCleaner(_PluginBase):
                 # Preserve this scan's event generation even if storage returns shared dicts.
                 pending = [dict(item) for item in self._load_pending()]
             result["retained"] = len(pending)
-            if not pending:
-                result["message"] = "暂无待处理种子"
-                return result
             selected_pending = []
             for item in pending:
                 if item["downloader"] in self._downloaders:
                     selected_pending.append(item)
                 else:
                     self._set_reason(item, "该下载器未选中，保留任务")
-            if not selected_pending:
-                result["message"] = "所选下载器暂无待处理种子"
-                return result
             snapshot = self._snapshot_torrents()
             if snapshot is None:
+                if not selected_pending:
+                    result["message"] = "暂无待处理种子" if not pending else "所选下载器暂无待处理种子"
+                    return result
                 result.update(success=False, message="无法核对下载器任务，本轮未执行清理")
                 return result
             all_torrents, service_types = snapshot
             download_oper = DownloadHistoryOper()
             transfer_oper = TransferHistoryOper()
-            for item in selected_pending:
+
+            existing_keys = {
+                (item["downloader"], item["hash"].lower()) for item in pending
+            }
+            deleted_keys = {
+                (entry.get("downloader"), str(entry.get("hash", "")).lower())
+                for entry in (self.get_data("history") or [])
+                if isinstance(entry, dict) and entry.get("action") == "deleted" and entry.get("hash")
+            }
+            discovered = self._discover_organized_candidates(
+                all_torrents, service_types, existing_keys, deleted_keys, transfer_oper
+            )
+            candidates = selected_pending + discovered
+            result["retained"] += len(discovered)
+
+            if not candidates:
+                result["message"] = "暂无待处理种子" if not pending else "所选下载器暂无待处理种子"
+                return result
+
+            for item in candidates:
                 result["checked"] += 1
                 self._refresh_pending_metadata(item, all_torrents)
                 if service_types.get(item["downloader"]) not in ("qbittorrent", "transmission"):
@@ -743,7 +921,11 @@ class TransferSeedCleaner(_PluginBase):
                         current = next((entry for entry in self._load_pending()
                                         if entry["downloader"] == item["downloader"]
                                         and entry["hash"].lower() == item["hash"].lower()), None)
-                        if not current or current.get("last_event") != item.get("last_event"):
+                        if not item.get("_discovered"):
+                            if not current or current.get("last_event") != item.get("last_event"):
+                                continue
+                        elif current is not None:
+                            # A transfer event arrived while we were inspecting this discovered torrent.
                             continue
                         if item["downloader"] not in self._downloaders:
                             self._set_reason(item, "该下载器未选中，保留任务")

@@ -209,41 +209,60 @@ def test_deselected_episode_still_on_disk_can_be_cleaned_when_safely_organized(t
     assert result.ready, result.reason
 
 
-def test_deselected_existing_file_still_requires_complete_download_record(tmp_path):
+def test_deselected_existing_file_with_transfer_allows_cleanup_even_if_download_state_stale(tmp_path):
+    """Real MoviePilot records can have stale download_files state after qB selection changes."""
     arguments = _candidate(tmp_path, names=("Season 1/E01.mkv", "Season 1/E02.mkv"))
     arguments["torrent_files"][1].update(selected=False, priority=0, progress=0)
     arguments["download_files"][1]["state"] = 0
 
     result = _inspect(arguments)
 
-    assert not result.ready
+    assert result.ready, result.reason
 
 
-@pytest.mark.parametrize("invalid_record", [
-    "other_downloader", "relative_name_escape", "absolute_name", "other_source",
-    "relative_savepath", "wrong_savepath", "duplicate_record",
-])
-def test_deselected_absent_record_still_requires_valid_identity_and_path(tmp_path, invalid_record):
+def test_download_files_from_other_downloader_blocks_cleanup(tmp_path):
     arguments = _deselected_episode(tmp_path, state=1)
-    record = arguments["download_files"][1]
-    if invalid_record == "other_downloader":
-        record["downloader"] = "another-qb"
-    elif invalid_record == "relative_name_escape":
-        record["filepath"] = "../Season 1/E02.mkv"
-    elif invalid_record == "absolute_name":
-        record["filepath"] = record["fullpath"]
-    elif invalid_record == "other_source":
-        record["fullpath"] = str(tmp_path / "outside" / "E02.mkv")
-    elif invalid_record == "relative_savepath":
-        record["savepath"] = "downloads/Show"
-    elif invalid_record == "wrong_savepath":
-        record["savepath"] = str(tmp_path / "outside")
-    else:
-        arguments["download_files"].append(dict(record))
+    arguments["download_files"][1]["downloader"] = "another-qb"
 
     result = _inspect(arguments)
 
     assert not result.ready
+
+
+def test_duplicate_download_files_records_do_not_block_cleanup(tmp_path):
+    """Regression: MoviePilot can store duplicate downloadfiles rows for the same pack."""
+    arguments = _candidate(tmp_path, names=("Season 1/E01.mkv", "Season 1/E02.mkv"))
+    arguments["download_files"].extend(deepcopy(arguments["download_files"]))
+
+    result = _inspect(arguments)
+
+    assert result.ready, result.reason
+
+
+def test_incomplete_or_missing_download_files_with_full_transfer_history_allows_cleanup(tmp_path):
+    """Regression: missing downloadfiles rows or missing download_history must not block
+    cleanup when every media file in the torrent has a verified transfer record."""
+    arguments = _candidate(tmp_path, names=("Season 1/E01.mkv", "Season 1/E02.mkv"))
+    arguments["download_files"].pop()
+    arguments["download_history"] = None
+
+    result = _inspect(arguments)
+
+    assert result.ready, result.reason
+
+
+def test_transfer_history_lookup_by_src_resolves_cross_hash_or_monitor_transfers(tmp_path):
+    """Regression: files organized via directory monitor or another hash are matched by src."""
+    arguments = _candidate(tmp_path, names=("Season 1/E01.mkv", "Season 1/E02.mkv"))
+    extra_history = arguments["transfer_histories"].pop()
+    extra_history["downloader"] = None
+    arguments["transfer_history_lookup"] = lambda src: (
+        [extra_history] if src == extra_history["src"] else []
+    )
+
+    result = _inspect(arguments)
+
+    assert result.ready, result.reason
 
 
 def test_deselected_absent_episode_does_not_bypass_selected_episode_transfer(tmp_path):
@@ -359,7 +378,7 @@ def test_missing_target_override_still_requires_all_successful_transfer_records(
     result = _inspect(arguments)
 
     assert not result.ready
-    assert any(reason in result.reason for reason in ("没有整理记录", "失败", "不是复制或硬链接"))
+    assert any(reason in result.reason for reason in ("没有整理记录", "失败", "软链接"))
 
 
 def test_missing_target_override_does_not_allow_permission_errors(tmp_path, monkeypatch):
@@ -403,7 +422,7 @@ def test_missing_target_override_still_validates_existing_targets(tmp_path, kind
     assert any(reason in result.reason for reason in ("普通文件", "软链接", "大小不一致"))
 
 
-@pytest.mark.parametrize("failure", ["invalid_target", "target_inside_downloads", "empty_source", "missing_source"])
+@pytest.mark.parametrize("failure", ["invalid_target", "target_inside_downloads", "empty_source"])
 def test_missing_target_override_keeps_path_and_source_protections(tmp_path, failure):
     arguments = _candidate(tmp_path)
     arguments["allow_missing_targets"] = True
@@ -413,14 +432,35 @@ def test_missing_target_override_keeps_path_and_source_protections(tmp_path, fai
         history["dest"] = "relative/path.mkv"
     elif failure == "target_inside_downloads":
         history["dest"] = str(Path(history["src"]).with_name("absent-copy.mkv"))
-    elif failure == "empty_source":
-        Path(history["src"]).write_bytes(b"")
     else:
-        Path(history["src"]).unlink()
+        Path(history["src"]).write_bytes(b"")
 
     result = _inspect(arguments)
 
     assert not result.ready
+
+
+def test_missing_source_with_verified_transfer_allows_cleanup_when_target_valid_or_allowed(tmp_path):
+    """Moved or externally removed source files still require verified transfer history."""
+    arguments = _candidate(tmp_path)
+    Path(arguments["transfer_histories"][0]["src"]).unlink()
+
+    # Valid existing library copy -> ready even with allow_missing_targets=False.
+    result = _inspect(arguments)
+    assert result.ready, result.reason
+
+    # Missing target without opt-in -> blocked.
+    Path(arguments["transfer_histories"][0]["dest"]).unlink()
+    assert not _inspect(arguments).ready
+
+    # Missing target with explicit opt-in -> ready.
+    arguments["allow_missing_targets"] = True
+    result = _inspect(arguments)
+    assert result.ready, result.reason
+
+    # Without transfer history -> always blocked.
+    arguments["transfer_histories"].clear()
+    assert not _inspect(arguments).ready
 
 
 def test_missing_target_override_does_not_allow_shared_download_files(tmp_path):
@@ -563,14 +603,15 @@ def test_separate_content_paths_do_not_require_other_file_queries(tmp_path):
     lookup.assert_not_called()
 
 
-def test_torrent_file_count_disagrees_with_download_records(tmp_path):
+def test_unorganized_extra_torrent_video_blocks_cleanup(tmp_path):
+    """Every downloaded video in the torrent must have a transfer record."""
     arguments = _candidate(tmp_path)
     arguments["torrent_files"].append({"name": "Season 1/E02.mkv", "selected": True})
 
     result = _inspect(arguments)
 
     assert not result.ready
-    assert "数量不一致" in result.reason
+    assert "没有整理记录" in result.reason
 
 
 @pytest.mark.parametrize("uncertain", ["no_inventory", "no_snapshot", "unknown_other_path"])
@@ -588,15 +629,15 @@ def test_uncertain_downloader_inventory_blocks_cleanup(tmp_path, uncertain):
     assert not result.ready
 
 
-def test_duplicate_basenames_without_relative_paths_are_ambiguous(tmp_path):
+def test_same_basename_in_different_subfolders_is_validated_by_full_path(tmp_path):
+    """Files with identical basenames in different season dirs are matched by full path."""
     arguments = _candidate(tmp_path, names=("Season 1/E01.mkv", "Season 2/E01.mkv"))
     for file in arguments["download_files"]:
         file["filepath"] = "E01.mkv"
 
     result = _inspect(arguments)
 
-    assert not result.ready
-    assert "无法逐一对应" in result.reason
+    assert result.ready, result.reason
 
 
 def test_parent_directory_escape_in_torrent_filename_is_rejected(tmp_path):
@@ -691,7 +732,41 @@ def test_download_record_source_must_match_torrent_file_location(tmp_path):
     result = _inspect(arguments)
 
     assert not result.ready
-    assert "种子文件与下载源路径不一致" in result.reason
+    assert "没有整理记录" in result.reason
+
+
+def test_v3_selected_completed_and_downloader_file_without_selected_field(tmp_path):
+    """MoviePilot V3 DownloaderTorrent.selected_completed and DownloaderFile (no selected attr)."""
+    arguments = _candidate(tmp_path, names=("Season 1/E01.mkv", "Season 1/E02.mkv"))
+    arguments["torrent"]["progress"] = 50
+    arguments["torrent"]["selected_completed"] = True
+    arguments["torrent_files"] = [
+        SimpleNamespace(id=0, name="Season 1/E01.mkv", size=10, priority=1, progress=1.0),
+        SimpleNamespace(id=1, name="Season 1/E02.mkv", size=10, priority=0, progress=0),
+    ]
+    Path(arguments["download_files"][1]["fullpath"]).unlink()
+    arguments["transfer_histories"].pop()
+
+    result = _inspect(arguments)
+    assert result.ready, result.reason
+
+    arguments["torrent"]["selected_completed"] = False
+    arguments["torrent"]["progress"] = 100
+    assert not _inspect(arguments).ready
+
+
+def test_v3_move_and_remote_storage_transfers(tmp_path):
+    """Support move mode and non-local dest_storage (e.g. u115/rclone)."""
+    arguments = _candidate(tmp_path)
+    arguments["transfer_histories"][0]["mode"] = "move"
+    Path(arguments["transfer_histories"][0]["src"]).unlink()
+    assert _inspect(arguments).ready
+
+    arguments2 = _candidate(tmp_path / "cloud")
+    arguments2["transfer_histories"][0]["mode"] = "rclone_copy"
+    arguments2["transfer_histories"][0]["dest"] = "/video/Show/E01.mkv"
+    arguments2["transfer_histories"][0]["dest_storage"] = "u115"
+    assert _inspect(arguments2).ready
 
 
 def test_copy_target_under_symlinked_parent_inside_torrent_is_rejected(tmp_path):

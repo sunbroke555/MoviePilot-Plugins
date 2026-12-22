@@ -965,17 +965,14 @@ def test_run_button_calls_only_the_manual_post_endpoint(runtime):
     assert not inspect.signature(plugin.run_now).parameters
 
 
-@pytest.mark.parametrize("unavailable", ["disabled", "no_selection", "empty", "unselected", "busy"])
+@pytest.mark.parametrize("unavailable", ["disabled", "no_selection", "busy"])
 def test_manual_button_is_disabled_when_it_cannot_run(runtime, unavailable):
     plugin, _, event = runtime
-    if unavailable != "empty":
-        plugin.on_transfer_complete(event)
+    plugin.on_transfer_complete(event)
     if unavailable == "disabled":
         plugin._enabled = False
     elif unavailable == "no_selection":
         plugin._downloaders = frozenset()
-    elif unavailable == "unselected":
-        plugin._downloaders = frozenset({"another-downloader"})
     elif unavailable == "busy":
         plugin._scan_lock.acquire()
 
@@ -984,6 +981,13 @@ def test_manual_button_is_disabled_when_it_cannot_run(runtime, unavailable):
     finally:
         if unavailable == "busy":
             plugin._scan_lock.release()
+
+
+def test_manual_button_is_enabled_even_when_pending_is_empty_for_sweep(runtime):
+    plugin, _, _ = runtime
+
+    assert plugin.get_data("pending") in (None, [])
+    assert _run_button(plugin)["props"]["disabled"] is False
 
 
 def test_manual_run_deletes_immediately_and_saves_visible_summary(runtime):
@@ -1063,8 +1067,9 @@ def test_manual_run_does_not_bypass_disabled_or_downloader_configuration(runtime
     chain.remove_torrents.assert_not_called()
 
 
-def test_manual_run_with_no_pending_work_records_empty_summary(runtime):
+def test_manual_run_with_no_pending_and_no_organized_torrents_records_empty_summary(runtime, plugin_module):
     plugin, chain, _ = runtime
+    plugin_module.TransferHistoryOper().list_by_hash.return_value = []
 
     result = plugin.run_now()
 
@@ -1073,8 +1078,65 @@ def test_manual_run_with_no_pending_work_records_empty_summary(runtime):
     assert result["message"]
     assert plugin.get_data("last_run")["time"]
     assert plugin.get_data("last_run")["message"] == result["message"]
-    chain.list_torrents.assert_not_called()
     chain.remove_torrents.assert_not_called()
+
+
+def test_scan_auto_discovers_organized_torrents_without_prior_event(runtime, plugin_module):
+    """Completed torrents organized while plugin was offline are auto-discovered and cleaned."""
+    plugin, chain, _ = runtime
+    rec = plugin_module.TransferHistoryOper().list_by_hash.return_value[0]
+    rec.download_hash = "abc123"
+
+    result = plugin.scan_pending()
+
+    assert result["success"] is True
+    assert result["checked"] == 1
+    assert result["deleted"] == 1
+    chain.remove_torrents.assert_called_once_with(
+        hashs="abc123", delete_file=True, downloader="qb"
+    )
+    assert plugin.get_data("pending") == []
+    assert plugin.get_data("history")[-1]["action"] == "deleted"
+
+
+def test_v3_object_event_data_and_disabled_downloader_config(runtime, plugin_module):
+    """Support MoviePilot V3 TransferResultContractData object payload and skip disabled downloaders."""
+    plugin, chain, _ = runtime
+    v3_event = plugin_module.Event(SimpleNamespace(
+        downloader="qb",
+        download_hash="abc123",
+        transferinfo=SimpleNamespace(success=True),
+    ))
+    plugin.on_transfer_complete(v3_event)
+    assert len(plugin.get_data("pending")) == 1
+
+    original_get_configs = plugin_module.DownloaderHelper.get_configs
+
+    def configs_with_disabled(self):
+        cfgs = dict(original_get_configs(self))
+        cfgs["disabled-tr"] = SimpleNamespace(type="transmission", enabled=False)
+        return cfgs
+
+    plugin_module.DownloaderHelper.get_configs = configs_with_disabled
+    try:
+        result = plugin.scan_pending()
+    finally:
+        plugin_module.DownloaderHelper.get_configs = original_get_configs
+
+    assert result["success"] is True
+    assert result["deleted"] == 1
+    chain.remove_torrents.assert_called_once_with(
+        hashs="abc123", delete_file=True, downloader="qb"
+    )
+
+
+def test_manifest_v3_flag_and_version_match(plugin_module):
+    import json
+    manifest_path = Path(__file__).resolve().parents[3] / "package.v2.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    entry = manifest["TransferSeedCleaner"]
+    assert entry["v3"] is True
+    assert entry["version"] == plugin_module.TransferSeedCleaner.plugin_version
 
 
 def test_manual_run_reports_downloader_failure_and_preserves_pending(runtime, plugin_module):
