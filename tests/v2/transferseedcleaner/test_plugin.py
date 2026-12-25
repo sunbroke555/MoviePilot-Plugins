@@ -171,6 +171,20 @@ def _component_text(page, component):
     ]
 
 
+def _nodes_with_class(page, class_name):
+    return [
+        node for node in _nodes(page)
+        if class_name in str(node.get("props", {}).get("class", "")).split()
+    ]
+
+
+def _class_text(page, class_name):
+    return [
+        str(node.get("text", node.get("props", {}).get("text", "")))
+        for node in _nodes_with_class(page, class_name)
+    ]
+
+
 def test_transfer_event_only_queues_and_deduplicates(runtime):
     plugin, chain, event = runtime
 
@@ -731,7 +745,7 @@ def test_transfer_event_records_full_history_torrent_name_instead_of_file_name(r
     plugin.on_transfer_complete(event)
 
     assert plugin.get_data("pending")[0]["name"] == history.torrent_name
-    assert history.torrent_name in _component_text(plugin.get_page(), "VListItemTitle")
+    assert history.torrent_name in _class_text(plugin.get_page(), "tsc-sub")
     chain.remove_torrents.assert_not_called()
 
 
@@ -748,7 +762,7 @@ def test_page_backfills_legacy_name_without_resetting_event_or_querying_download
     page = plugin.get_page()
     text = _page_text(page)
 
-    assert history.torrent_name in _component_text(page, "VListItemTitle")
+    assert history.torrent_name in _class_text(page, "tsc-sub")
     assert "qb" in text and "abc123" in text
     assert datetime.fromtimestamp(last_event).strftime("%Y-%m-%d %H:%M:%S") in text
     assert plugin.get_data("pending")[0]["name"] == history.torrent_name
@@ -799,9 +813,11 @@ def test_scan_caches_raw_torrent_title_and_preserves_both_names_in_deletion_hist
     pending = plugin.get_data("pending")[0]
     assert pending["name"] == torrent.title
     assert pending["organized_names"] == [final_name]
-    assert torrent.title in _component_text(plugin.get_page(), "VListItemTitle")
-    assert "整理后：" + final_name in _component_text(plugin.get_page(), "VListItemSubtitle")
-    assert "可清理（预览）" in _page_text(plugin.get_page())
+    page = plugin.get_page()
+    assert "示例剧 - S01E01 - 第一集" in _class_text(page, "tsc-title")
+    assert torrent.title in _class_text(page, "tsc-sub")
+    assert final_name in _page_text(page)
+    assert "可清理（预览）" in _page_text(page)
     chain.remove_torrents.assert_not_called()
 
     plugin._dry_run = False
@@ -814,8 +830,10 @@ def test_scan_caches_raw_torrent_title_and_preserves_both_names_in_deletion_hist
     history = plugin.get_data("history")[-1]
     assert history["name"] == torrent.title
     assert history["organized_names"] == [final_name]
-    assert torrent.title in _component_text(plugin.get_page(), "VListItemTitle")
-    assert "整理后：" + final_name in _component_text(plugin.get_page(), "VListItemSubtitle")
+    page = plugin.get_page()
+    assert "示例剧 - S01E01 - 第一集" in _class_text(page, "tsc-title")
+    assert torrent.title in _class_text(page, "tsc-sub")
+    assert final_name in _page_text(page)
 
 
 @pytest.mark.parametrize("unavailable", ["missing", "different_downloader", "lookup_failure"])
@@ -836,7 +854,7 @@ def test_unavailable_or_mismatched_history_name_keeps_hash_visible(runtime, plug
     page = plugin.get_page()
     text = _page_text(page)
 
-    assert "名称暂不可用" in _component_text(page, "VListItemTitle")
+    assert "名称暂不可用" in _class_text(page, "tsc-sub")
     assert "qb" in text and "abc123" in text
     assert "Wrong.Downloaders.Pack" not in str(page)
     assert "Only.One.Episode.mkv" not in str(page)
@@ -862,8 +880,8 @@ def test_subtitle_uses_deduplicated_final_filenames_for_multiple_episodes(runtim
     names = plugin.get_data("pending")[0]["organized_names"]
     assert set(names) == {"剧集 - S01E01.mkv", "剧集 - S01E02.mkv"}
     assert len(names) == 2
-    assert any(text.startswith("整理后：") and "共 2 个已整理文件" in text
-               for text in _component_text(page, "VListItemSubtitle"))
+    assert any("剧集" in text and "共 2 个已整理文件" in text
+               for text in _class_text(page, "tsc-title"))
 
 
 def test_organized_names_exclude_other_task_and_latest_failed_transfer(runtime, plugin_module):
@@ -898,7 +916,8 @@ def test_successful_empty_name_lookup_clears_stale_cache_but_exception_preserves
     lookup.side_effect = RuntimeError("history temporarily unavailable")
 
     page = plugin.get_page()
-    assert "整理后：Show.mkv" in _component_text(page, "VListItemSubtitle")
+    assert "Show" in _class_text(page, "tsc-title")
+    assert "Show.mkv" in _page_text(page)
     assert plugin.get_data("pending")[0]["organized_names"] == ["Show.mkv"]
 
     lookup.side_effect = None
@@ -923,17 +942,83 @@ def test_record_page_shows_every_row_in_direct_neutral_lists_without_groups(runt
     page = plugin.get_page()
 
     assert not list(_nodes(page, "VAlert"))
-    lists = list(_nodes(page, "VList"))
-    assert len(lists) == 2
-    assert sorted(len(list(_nodes([record_list], "VListItem"))) for record_list in lists) == [8, 12]
-    titles = _component_text(page, "VListItemTitle")
+    tables = _nodes_with_class(page, "tsc-table")
+    assert len(tables) == 2
+    data_row_counts = sorted(
+        len([
+            node for node in _nodes_with_class([table], "tsc-row")
+            if "tsc-row-head" not in str(node.get("props", {}).get("class", "")).split()
+        ])
+        for table in tables
+    )
+    assert data_row_counts == [8, 12]
+    titles = _class_text(page, "tsc-title")
+    subs = _class_text(page, "tsc-sub")
     assert len(titles) == 20
-    assert set(titles) == {
+    assert set(subs) == {
         *(f"Complete.Torrent.Name.{index}" for index in range(12)),
         *(f"Deleted.Torrent.Name.{index}" for index in range(8)),
     }
+    assert {f"剧集 - S01E{index + 1:02}" for index in range(8)}.issubset(set(titles))
     assert not any(str(node.get("component", "")).startswith("VExpansionPanel") for node in _nodes(page))
     assert "第 1 组" not in _page_text(page)
+
+
+def test_hybrid_dashboard_renders_status_bar_kpis_and_pending_shortcut(runtime):
+    plugin, _, _ = runtime
+    plugin.save_data("pending", [{
+        "downloader": "qb", "hash": "p1", "name": "Pending.Show.S01",
+        "last_event": time.time(), "reason": "仍有文件没有整理记录",
+        "organized_names": ["示例剧 - S01E01.mkv"],
+    }])
+    plugin.save_data("history", [
+        {
+            "downloader": "qb", "hash": "h1", "name": "Done.Show.S01",
+            "time": "2026-12-25 18:13:39", "action": "deleted",
+            "message": "已删除下载器任务及下载文件",
+            "organized_names": ["已完成剧 - S01E01.mkv"],
+        },
+        {
+            "downloader": "qb", "hash": "h2", "name": "Gone.Show.S01",
+            "time": "2026-12-25 18:09:39", "action": "removed",
+            "message": "下载器任务已不存在，已移出待处理（未删除文件）",
+            "organized_names": ["已移出剧 - S01E01.mkv"],
+        },
+    ])
+    plugin.save_data("last_run", {
+        "time": "2026-12-25 18:15:00",
+        "checked": 3, "deleted": 1, "ready": 0, "removed": 1, "retained": 1,
+        "message": "检查完成",
+    })
+
+    page = plugin.get_page()
+    text = _page_text(page)
+
+    assert len(_nodes_with_class(page, "tsc-header")) == 1
+    assert "运行中 · 自动清理" in text
+    assert "每 10 分钟巡检" in text
+    assert "下载器：qb" in text
+    assert "最近检查：2026-12-25 18:15:00" in text
+
+    kpis = _nodes_with_class(page, "tsc-kpi")
+    assert len(kpis) == 4
+    assert _class_text(page, "tsc-kpi-num") == ["1", "1", "0 / 1", "1"]
+
+    alerts = _nodes_with_class(page, "tsc-alert")
+    assert len(alerts) == 1
+    pending_radio = next(
+        node for node in _nodes(page, "input")
+        if node.get("props", {}).get("value") == "pending"
+    )
+    alert_btn = _nodes_with_class(page, "tsc-alert-btn")[0]
+    assert alert_btn["component"] == "label"
+    assert alert_btn["props"]["for"] == pending_radio["props"]["id"]
+
+    # Clearing pending removes the warning banner and renders the empty state.
+    plugin.save_data("pending", [])
+    clean_page = plugin.get_page()
+    assert not _nodes_with_class(clean_page, "tsc-alert")
+    assert "暂无待处理种子，所有已整理任务均已清理完毕" in _page_text(clean_page)
 
 
 def _run_button(plugin):

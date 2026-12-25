@@ -31,7 +31,7 @@ class TransferSeedCleaner(_PluginBase):
     plugin_name = "整理后清理做种"
     plugin_desc = "确认整种已安全入库后，删除下载器任务和下载文件。"
     plugin_icon = "https://raw.githubusercontent.com/jxxghp/MoviePilot-Plugins/main/icons/clean.png"
-    plugin_version = "1.4.0"
+    plugin_version = "1.4.1"
     plugin_author = "sunbroke555"
     author_url = "https://github.com/sunbroke555"
     plugin_config_prefix = "transferseedcleaner_"
@@ -196,10 +196,9 @@ class TransferSeedCleaner(_PluginBase):
         }
 
     def get_page(self) -> List[dict]:
-        """Show history-first record tabs and an authenticated run-now action."""
+        """Render the A+B hybrid dashboard: status bar, 4 KPI cards, and compact ops table."""
         pending = sorted(self._load_pending(), key=lambda item: float(item["last_event"]), reverse=True)
         history = list(reversed((self.get_data("history") or [])[-100:]))
-        target_names = "、".join(sorted(self._downloaders)) or "未选择"
         for item in pending:
             self._refresh_pending_metadata(item)
         for item in history:
@@ -208,144 +207,456 @@ class TransferSeedCleaner(_PluginBase):
                 item["organized_names"] = self._history_organized_names(item) or []
         running = self._scan_lock.locked()
         can_run = self._enabled and not running and bool(self._downloaders)
-        page = [{
-            "component": "div",
-            "props": {"class": "d-flex align-center flex-wrap mb-3", "style": "gap: 12px;"},
-            "content": [{
-                "component": "VBtn",
-                "props": {"color": "primary", "variant": "flat", "disabled": not can_run},
-                "text": "立即执行",
-                "events": {"click": {
-                    "api": f"plugin/{self.__class__.__name__}/run_now",
-                    "method": "post",
-                    "params": {},
-                }},
-            }, {
-                "component": "span", "props": {"class": "text-body-2 text-medium-emphasis"},
-                "text": "正在检查待处理种子…" if running else (
-                    "预览不删除种子和文件；已不存在的任务会移出待处理。" if self._dry_run
-                    else "立即检查待处理及已整理完成的种子，并清理符合条件的任务。"
-                ),
-            }],
-        }, {
-            "component": "div",
-            "props": {"class": "text-body-2 text-medium-emphasis mb-3"},
-            "text": (f"{'已启用' if self._enabled else '已停用'} · "
-                     f"{'预览模式' if self._dry_run else '自动清理'} · "
-                     f"每 {self._interval_minutes} 分钟检查 · 下载器：{target_names}"),
-        }]
-        last_run = self.get_data("last_run")
-        if last_run:
-            page.append({
-                "component": "div", "props": {"class": "text-caption text-medium-emphasis mb-3"},
-                "text": (f"最近执行：{last_run.get('time')} · {last_run.get('message')} · "
-                         f"检查 {last_run.get('checked', 0)} 个 · 清理 {last_run.get('deleted', 0)} 个 · "
-                         f"移出待处理 {last_run.get('removed', 0)} 个 · "
-                         f"预览可清理 {last_run.get('ready', 0)} 个 · 保留 {last_run.get('retained', 0)} 个"),
-            })
-        page.append(self._record_tabs(history, pending))
-        return page
-
-    def _record_tabs(self, history: List[dict], pending: List[dict]) -> dict:
-        # PageRender does not bind shared models between VTabs and VWindow.
-        # Native radio controls keep these two views local, keyboard-accessible,
-        # and independent of plugin configuration or API calls.
-        group = f"transferseedcleaner-tabs-{uuid4().hex}"
+        last_run = self.get_data("last_run") or {}
+        group = f"tsc-page-{uuid4().hex}"
         history_id, pending_id = f"{group}-history", f"{group}-pending"
-        selected = ", ".join(f'#{tab}:checked ~ .record-tab-labels label[for="{tab}"]'
-                             for tab in (history_id, pending_id))
-        focused = ", ".join(f'#{tab}:focus-visible ~ .record-tab-labels label[for="{tab}"]'
-                            for tab in (history_id, pending_id))
-        styles = f"""
-#{group} {{ position: relative; }}
-#{group} > input {{ position: absolute; width: 1px; height: 1px; opacity: 0; }}
-#{group} > .record-tab-labels {{ display: flex; margin-bottom: 12px; border-bottom: 1px solid rgba(var(--v-theme-on-surface), .12); }}
-#{group} > .record-tab-labels label {{ flex: 1; padding: 12px 16px; text-align: center; cursor: pointer; border-bottom: 2px solid transparent; color: rgba(var(--v-theme-on-surface), .65); }}
-{selected} {{ color: rgb(var(--v-theme-primary)); border-bottom-color: rgb(var(--v-theme-primary)); }}
-{focused} {{ outline: 2px solid rgb(var(--v-theme-primary)); outline-offset: -4px; }}
-#{history_id}:not(:checked) ~ .record-history, #{pending_id}:not(:checked) ~ .record-pending {{ display: none; }}
+
+        root_content: List[dict] = [
+            {"component": "style", "text": self._page_styles(group, history_id, pending_id)},
+            self._header_bar(running=running, can_run=can_run, last_run=last_run),
+            self._kpi_cards(pending=pending, history=history, last_run=last_run),
+            self._record_tabs(group, history_id, pending_id, history, pending),
+        ]
+        return [{
+            "component": "div",
+            "props": {"id": group, "class": "tsc-root"},
+            "content": root_content,
+        }]
+
+    @staticmethod
+    def _page_styles(group: str, history_id: str, pending_id: str) -> str:
+        """Build theme-aware CSS scoped strictly to this plugin page container."""
+        p = f"#{group}"
+        return f"""
+{p} {{ display: grid; gap: 14px; font-size: 13px; color: rgb(var(--v-theme-on-surface)); }}
+{p} .tsc-wrap {{ white-space: normal; overflow-wrap: anywhere; word-break: break-word; }}
+{p} .tsc-mono {{ font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }}
+{p} .tsc-muted {{ color: rgba(var(--v-theme-on-surface), .68); }}
+{p} .tsc-subtle {{ color: rgba(var(--v-theme-on-surface), .50); }}
+{p} .tsc-header {{
+  padding: 13px 16px; border-radius: 12px;
+  background: rgba(var(--v-theme-on-surface), .04);
+  border: 1px solid rgba(var(--v-theme-on-surface), .10);
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px;
+}}
+{p} .tsc-chips {{ display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }}
+{p} .tsc-actions {{ display: flex; flex-wrap: wrap; align-items: center; gap: 12px; }}
+{p} .tsc-chip {{
+  display: inline-flex; align-items: center; gap: 5px;
+  font-size: 12px; font-weight: 600; padding: 3px 10px; border-radius: 999px; white-space: nowrap;
+  background: rgba(var(--v-theme-on-surface), .08); color: rgba(var(--v-theme-on-surface), .78);
+}}
+{p} .tsc-chip-sm {{ font-size: 11.5px; padding: 2px 9px; }}
+{p} .tsc-chip-success {{ background: rgba(var(--v-theme-success), .15); color: rgb(var(--v-theme-success)); }}
+{p} .tsc-chip-warning {{ background: rgba(var(--v-theme-warning), .16); color: rgb(var(--v-theme-warning)); }}
+{p} .tsc-chip-error {{ background: rgba(var(--v-theme-error), .15); color: rgb(var(--v-theme-error)); }}
+{p} .tsc-chip-info {{ background: rgba(var(--v-theme-info), .15); color: rgb(var(--v-theme-info)); }}
+{p} .tsc-chip-primary {{ background: rgba(var(--v-theme-primary), .15); color: rgb(var(--v-theme-primary)); }}
+{p} .tsc-dot {{ width: 7px; height: 7px; border-radius: 50%; background: currentColor; display: inline-block; }}
+{p} .tsc-kpis {{ display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; }}
+@media (max-width: 720px) {{ {p} .tsc-kpis {{ grid-template-columns: repeat(2, minmax(0, 1fr)); }} }}
+{p} .tsc-kpi {{
+  padding: 13px 15px; border-radius: 12px;
+  background: rgba(var(--v-theme-on-surface), .025);
+  border: 1px solid rgba(var(--v-theme-on-surface), .10);
+  display: flex; flex-direction: column; gap: 4px;
+}}
+{p} .tsc-kpi-label {{ font-size: 12px; color: rgba(var(--v-theme-on-surface), .65); }}
+{p} .tsc-kpi-num {{ font-size: 23px; font-weight: 700; line-height: 1.15; letter-spacing: -0.02em; }}
+{p} .tsc-kpi-sub {{ font-size: 11.5px; color: rgba(var(--v-theme-on-surface), .50); }}
+{p} .tsc-c-success {{ color: rgb(var(--v-theme-success)); }}
+{p} .tsc-c-warning {{ color: rgb(var(--v-theme-warning)); }}
+{p} .tsc-c-error {{ color: rgb(var(--v-theme-error)); }}
+{p} .tsc-c-info {{ color: rgb(var(--v-theme-info)); }}
+{p} .tsc-c-primary {{ color: rgb(var(--v-theme-primary)); }}
+{p} .tsc-tabs-wrap {{ position: relative; }}
+{p} .tsc-tabs-wrap > input {{ position: absolute; width: 1px; height: 1px; opacity: 0; pointer-events: none; }}
+{p} .tsc-alert {{
+  display: none; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px;
+  padding: 10px 14px; margin-bottom: 12px; border-radius: 10px;
+  background: rgba(var(--v-theme-warning), .14); color: rgb(var(--v-theme-warning));
+  font-size: 13px; font-weight: 500;
+}}
+#{history_id}:checked ~ .tsc-alert {{ display: flex; }}
+{p} .tsc-alert-btn {{
+  cursor: pointer; padding: 4px 10px; border-radius: 7px; font-size: 12px; font-weight: 600;
+  border: 1px solid rgba(var(--v-theme-warning), .55); color: rgb(var(--v-theme-warning));
+  user-select: none;
+}}
+{p} .tsc-tab-bar {{
+  display: flex; gap: 6px; margin-bottom: 12px;
+  border-bottom: 1px solid rgba(var(--v-theme-on-surface), .12);
+}}
+{p} .tsc-tab-bar label {{
+  display: inline-flex; align-items: center; gap: 7px;
+  padding: 9px 14px; cursor: pointer; font-size: 13.5px; font-weight: 600;
+  border-bottom: 2px solid transparent; color: rgba(var(--v-theme-on-surface), .62);
+  user-select: none;
+}}
+{p} .tsc-badge {{
+  font-size: 11px; padding: 1px 7px; border-radius: 999px;
+  background: rgba(var(--v-theme-on-surface), .10); color: rgba(var(--v-theme-on-surface), .70);
+}}
+{p} .tsc-badge-warn {{ background: rgba(var(--v-theme-warning), .18); color: rgb(var(--v-theme-warning)); }}
+#{history_id}:checked ~ .tsc-tab-bar label[for="{history_id}"],
+#{pending_id}:checked ~ .tsc-tab-bar label[for="{pending_id}"] {{
+  color: rgb(var(--v-theme-primary)); border-bottom-color: rgb(var(--v-theme-primary));
+}}
+#{history_id}:checked ~ .tsc-tab-bar label[for="{history_id}"] .tsc-badge,
+#{pending_id}:checked ~ .tsc-tab-bar label[for="{pending_id}"] .tsc-badge:not(.tsc-badge-warn) {{
+  background: rgba(var(--v-theme-primary), .16); color: rgb(var(--v-theme-primary));
+}}
+#{history_id}:focus-visible ~ .tsc-tab-bar label[for="{history_id}"],
+#{pending_id}:focus-visible ~ .tsc-tab-bar label[for="{pending_id}"] {{
+  outline: 2px solid rgb(var(--v-theme-primary)); outline-offset: -3px;
+}}
+#{history_id}:not(:checked) ~ .record-history,
+#{pending_id}:not(:checked) ~ .record-pending {{ display: none; }}
+{p} .tsc-table {{
+  border: 1px solid rgba(var(--v-theme-on-surface), .10); border-radius: 12px;
+  overflow: hidden; max-height: 520px; overflow-y: auto;
+}}
+{p} .tsc-row {{
+  display: grid; grid-template-columns: 108px minmax(0, 1fr) 168px; gap: 12px;
+  padding: 12px 16px; border-bottom: 1px solid rgba(var(--v-theme-on-surface), .09); align-items: start;
+}}
+{p} .tsc-row:last-child {{ border-bottom: 0; }}
+{p} .tsc-row:not(.tsc-row-head):hover {{ background: rgba(var(--v-theme-on-surface), .03); }}
+{p} .tsc-row-head {{
+  position: sticky; top: 0; z-index: 2;
+  background: rgb(var(--v-theme-surface));
+  box-shadow: inset 0 -1px 0 rgba(var(--v-theme-on-surface), .10);
+  font-size: 11.5px; font-weight: 700; color: rgba(var(--v-theme-on-surface), .52);
+  padding: 9px 16px;
+}}
+{p} .tsc-right {{ text-align: right; font-size: 12px; color: rgba(var(--v-theme-on-surface), .55); }}
+@media (max-width: 720px) {{
+  {p} .tsc-row {{ grid-template-columns: 1fr; gap: 6px; }}
+  {p} .tsc-row-head {{ display: none; }}
+  {p} .tsc-right {{ text-align: left; }}
+}}
+{p} .tsc-title {{ font-weight: 600; font-size: 13.5px; line-height: 1.4; }}
+{p} .tsc-sub {{ font-size: 11.5px; margin-top: 2px; color: rgba(var(--v-theme-on-surface), .52); }}
+{p} .tsc-reason {{ font-size: 12px; margin-top: 5px; font-weight: 500; }}
+{p} .tsc-details {{ margin-top: 7px; }}
+{p} .tsc-details > summary {{
+  cursor: pointer; font-size: 12px; font-weight: 500; color: rgb(var(--v-theme-primary));
+  list-style: none; display: inline-flex; align-items: center; gap: 4px; user-select: none;
+}}
+{p} .tsc-details > summary::-webkit-details-marker {{ display: none; }}
+{p} .tsc-details > summary::before {{ content: "▸"; display: inline-block; font-size: 11px; transition: transform .15s; }}
+{p} .tsc-details[open] > summary::before {{ transform: rotate(90deg); }}
+{p} .tsc-detail-box {{
+  margin-top: 7px; padding: 10px 12px; border-radius: 9px;
+  background: rgba(var(--v-theme-on-surface), .04);
+  border: 1px solid rgba(var(--v-theme-on-surface), .09);
+  font-size: 12px; display: grid; gap: 5px;
+}}
+{p} .tsc-detail-kv {{ display: flex; flex-wrap: wrap; gap: 6px; align-items: baseline; }}
+{p} .tsc-detail-k {{ color: rgba(var(--v-theme-on-surface), .52); min-width: 68px; font-weight: 600; }}
+{p} .tsc-detail-files {{
+  margin-top: 4px; padding-top: 6px; border-top: 1px dashed rgba(var(--v-theme-on-surface), .12);
+  display: grid; gap: 3px; max-height: 150px; overflow-y: auto;
+}}
+{p} .tsc-empty {{
+  padding: 32px 16px; text-align: center; border-radius: 12px; font-size: 13px;
+  color: rgba(var(--v-theme-on-surface), .55);
+  border: 1px dashed rgba(var(--v-theme-on-surface), .18);
+}}
 """
+
+    def _header_bar(self, *, running: bool, can_run: bool, last_run: dict) -> dict:
+        """Render the top status chips bar and the manual execution trigger."""
+        if not self._enabled:
+            state_cls, state_text = "tsc-chip", "已停用"
+        elif self._dry_run:
+            state_cls, state_text = "tsc-chip tsc-chip-primary", "运行中 · 预览模式"
+        else:
+            state_cls, state_text = "tsc-chip tsc-chip-success", "运行中 · 自动清理"
+
+        chips = [
+            {"component": "span", "props": {"class": state_cls}, "content": [
+                {"component": "span", "props": {"class": "tsc-dot"}},
+                {"component": "span", "text": state_text},
+            ]},
+            {"component": "span", "props": {"class": "tsc-chip"},
+             "text": f"每 {self._interval_minutes} 分钟巡检"},
+            {"component": "span",
+             "props": {"class": "tsc-chip tsc-chip-info" if self._downloaders else "tsc-chip tsc-chip-warning"},
+             "text": "下载器：" + ("、".join(sorted(self._downloaders)) or "未选择")},
+        ]
+        if self._allow_missing_targets:
+            chips.append({"component": "span", "props": {"class": "tsc-chip"}, "text": "允许目标缺失"})
+
+        status_hint = "正在检查待处理种子…" if running else (
+            f"最近检查：{last_run.get('time')}" if last_run.get("time") else "尚未执行检查"
+        )
         return {
             "component": "div",
-            "props": {"id": group, "role": "group", "aria-label": "清理记录与待处理"},
+            "props": {"class": "tsc-header"},
             "content": [
-                {"component": "style", "text": styles},
-                {"component": "input", "props": {
-                    "type": "radio", "name": group, "id": history_id, "value": "history",
-                    "checked": True, "aria-controls": f"{history_id}-panel",
-                }},
-                {"component": "input", "props": {
-                    "type": "radio", "name": group, "id": pending_id, "value": "pending",
-                    "aria-controls": f"{pending_id}-panel",
-                }},
-                {"component": "div", "props": {"class": "record-tab-labels text-body-1"}, "content": [
-                    {"component": "label", "props": {"for": history_id, "id": f"{history_id}-label"},
-                     "text": f"清理记录 · {len(history)}"},
-                    {"component": "label", "props": {"for": pending_id, "id": f"{pending_id}-label"},
-                     "text": f"待处理 · {len(pending)}"},
+                {"component": "div", "props": {"class": "tsc-chips"}, "content": chips},
+                {"component": "div", "props": {"class": "tsc-actions"}, "content": [
+                    {"component": "span", "props": {"class": "tsc-subtle", "style": "font-size: 12px;"},
+                     "text": status_hint},
+                    {
+                        "component": "VBtn",
+                        "props": {"color": "primary", "variant": "flat", "size": "small", "disabled": not can_run},
+                        "text": "立即执行",
+                        "events": {"click": {
+                            "api": f"plugin/{self.__class__.__name__}/run_now",
+                            "method": "post",
+                            "params": {},
+                        }},
+                    },
                 ]},
-                {"component": "div", "props": {
-                    "class": "record-history", "id": f"{history_id}-panel", "role": "region",
-                    "aria-labelledby": f"{history_id}-label",
-                }, "content": [self._record_list(history, deleted=True)]},
-                {"component": "div", "props": {
-                    "class": "record-pending", "id": f"{pending_id}-panel", "role": "region",
-                    "aria-labelledby": f"{pending_id}-label",
-                }, "content": [self._record_list(pending)]},
             ],
         }
 
-    def _record_list(self, items: List[dict], deleted: bool = False) -> dict:
-        rows = []
-        for item in items:
-            if rows:
-                rows.append({"component": "div", "props": {
-                    "role": "separator", "style": "border-top: 1px solid rgba(var(--v-theme-on-surface), 0.12);",
-                }})
-            rows.append(self._record_row(item, deleted))
-        if not rows:
-            return {"component": "div", "props": {"class": "text-body-2 text-medium-emphasis py-2"},
-                    "text": "暂无清理记录" if deleted else "暂无待处理种子"}
+    @staticmethod
+    def _kpi_cards(*, pending: List[dict], history: List[dict], last_run: dict) -> dict:
+        """Render the 4-card KPI summary row."""
+        pending_count = len(pending)
+        deleted_last = int(last_run.get("deleted", 0) or 0)
+        checked_last = int(last_run.get("checked", 0) or 0)
+        ready_last = int(last_run.get("ready", 0) or 0)
+        removed_last = int(last_run.get("removed", 0) or 0)
+        total_deleted = sum(1 for item in history if item.get("action") != "removed")
+        last_msg = last_run.get("message") or "等待首次巡检"
+
+        def card(label: str, value: str, sub: str, color_cls: str = "") -> dict:
+            num_cls = f"tsc-kpi-num {color_cls}".strip()
+            return {
+                "component": "div",
+                "props": {"class": "tsc-kpi"},
+                "content": [
+                    {"component": "span", "props": {"class": "tsc-kpi-label"}, "text": label},
+                    {"component": "span", "props": {"class": num_cls}, "text": value},
+                    {"component": "span", "props": {"class": "tsc-kpi-sub tsc-wrap"}, "text": sub},
+                ],
+            }
+
         return {
-            "component": "VList",
-            "props": {"density": "compact", "style": "max-height: 480px; overflow-y: auto;"},
-            "content": rows,
+            "component": "div",
+            "props": {"class": "tsc-kpis"},
+            "content": [
+                card(
+                    "当前待处理",
+                    str(pending_count),
+                    "存在未整理或被拦截项" if pending_count else "全部清空，状态健康",
+                    "tsc-c-warning" if pending_count else "tsc-c-success",
+                ),
+                card(
+                    "上次清理",
+                    str(deleted_last),
+                    f"{last_msg} · 检查 {checked_last} 个" if last_run else last_msg,
+                    "tsc-c-success",
+                ),
+                card(
+                    "预览可清 / 移出",
+                    f"{ready_last} / {removed_last}",
+                    "仅预览命中 / 已消失移出",
+                    "tsc-c-info",
+                ),
+                card(
+                    "近 100 条累计清理",
+                    str(total_deleted),
+                    f"记录共 {len(history)} 条",
+                ),
+            ],
         }
 
-    def _record_row(self, item: dict, deleted: bool) -> dict:
-        wrap = "white-space: normal; overflow-wrap: anywhere; overflow: visible; text-overflow: clip; -webkit-line-clamp: unset;"
-        names = item.get("organized_names") or []
-        subtitle = (names[0] + (f" · 共 {len(names)} 个已整理文件" if len(names) > 1 else "")) if names else "暂无成功整理名称"
-        if deleted:
-            status = "已移出待处理" if item.get("action") == "removed" else "已清理"
-        else:
-            status = self._pending_status(item)
-        timestamp = item.get("time") if deleted else self._format_time(float(item["last_event"]))
-        content = [{
-            "component": "VListItemTitle", "props": {"class": "text-body-1 font-weight-medium", "style": wrap},
-            "text": item.get("name") or "名称暂不可用",
-        }, {
-            "component": "VListItemSubtitle", "props": {"class": "mt-1", "style": wrap},
-            "text": f"整理后：{subtitle}",
-        }, {
-            "component": "div", "props": {"class": "text-caption text-medium-emphasis mt-2", "style": wrap},
-            "text": f"{status} · {item['downloader']} · {timestamp}",
+    def _record_tabs(
+        self, group: str, history_id: str, pending_id: str,
+        history: List[dict], pending: List[dict],
+    ) -> dict:
+        """Render pure-CSS radio tabs with an optional pending alert shortcut."""
+        content: List[dict] = [
+            {"component": "input", "props": {
+                "type": "radio", "name": group, "id": history_id, "value": "history",
+                "checked": True, "aria-controls": f"{history_id}-panel",
+            }},
+            {"component": "input", "props": {
+                "type": "radio", "name": group, "id": pending_id, "value": "pending",
+                "aria-controls": f"{pending_id}-panel",
+            }},
+        ]
+        if pending:
+            content.append({
+                "component": "div",
+                "props": {"class": "tsc-alert"},
+                "content": [
+                    {"component": "span",
+                     "text": f"当前有 {len(pending)} 个待处理种子暂未清理（未整理完成或已跳过），建议检查"},
+                    {"component": "label", "props": {"for": pending_id, "class": "tsc-alert-btn"},
+                     "text": "查看待处理 →"},
+                ],
+            })
+        pending_badge_cls = "tsc-badge tsc-badge-warn" if pending else "tsc-badge"
+        content.extend([
+            {"component": "div", "props": {"class": "tsc-tab-bar"}, "content": [
+                {"component": "label", "props": {"for": history_id, "id": f"{history_id}-label"}, "content": [
+                    {"component": "span", "text": "清理记录"},
+                    {"component": "span", "props": {"class": "tsc-badge"}, "text": str(len(history))},
+                ]},
+                {"component": "label", "props": {"for": pending_id, "id": f"{pending_id}-label"}, "content": [
+                    {"component": "span", "text": "待处理"},
+                    {"component": "span", "props": {"class": pending_badge_cls}, "text": str(len(pending))},
+                ]},
+            ]},
+            {"component": "div", "props": {
+                "class": "record-history", "id": f"{history_id}-panel", "role": "region",
+                "aria-labelledby": f"{history_id}-label",
+            }, "content": [self._record_table(history, deleted=True)]},
+            {"component": "div", "props": {
+                "class": "record-pending", "id": f"{pending_id}-panel", "role": "region",
+                "aria-labelledby": f"{pending_id}-label",
+            }, "content": [self._record_table(pending, deleted=False)]},
+        ])
+        return {
+            "component": "div",
+            "props": {"class": "tsc-tabs-wrap", "role": "group", "aria-label": "清理记录与待处理"},
+            "content": content,
+        }
+
+    def _record_table(self, items: List[dict], deleted: bool = False) -> dict:
+        """Render the 3-column compact ops table."""
+        if not items:
+            return {
+                "component": "div",
+                "props": {"class": "tsc-empty"},
+                "text": "暂无清理记录" if deleted else "暂无待处理种子，所有已整理任务均已清理完毕",
+            }
+        rows: List[dict] = [{
+            "component": "div",
+            "props": {"class": "tsc-row tsc-row-head"},
+            "content": [
+                {"component": "div", "text": "状态"},
+                {"component": "div", "text": "媒体 / 种子信息"},
+                {"component": "div", "props": {"style": "text-align: right;"}, "text": "时间与下载器"},
+            ],
         }]
-        if not deleted and status in ("未整理完成", "已跳过"):
-            content.append({"component": "div", "props": {"class": "text-caption text-medium-emphasis", "style": wrap},
-                            "text": item.get("reason") or "等待检查结果"})
-        details = [{"component": "summary", "text": "查看详情"},
-                   {"component": "div", "props": {"style": wrap}, "text": f"Hash：{item['hash']}"}]
+        rows.extend(self._record_row(item, deleted) for item in items)
+        return {"component": "div", "props": {"class": "tsc-table"}, "content": rows}
+
+    @staticmethod
+    def _display_title(item: dict) -> str:
+        """Prefer the human-readable organized Chinese title over raw torrent release names."""
+        names = item.get("organized_names") or []
+        if not names:
+            return item.get("name") or "名称暂不可用"
+        first = str(names[0])
+        stem = PurePosixPath(first).stem or first
+        if len(names) == 1:
+            return stem
+        show = first.split(" - ")[0].strip() or stem
+        return f"{show}（共 {len(names)} 个已整理文件）"
+
+    def _status_badge(self, item: dict, deleted: bool) -> Tuple[str, str, str]:
+        """Return (label, chip_class, reason_color_class) for a row."""
         if deleted:
-            details.append({"component": "div", "text": item.get("message") or "已删除下载器任务及下载文件"})
-            details.extend({"component": "div", "props": {"style": wrap}, "text": f"已忽略缺失目标：{path}"}
-                           for path in item.get("ignored_missing_targets") or [])
-        elif status == "可清理（预览）" and item.get("reason") != "预览：符合删除条件":
-            details.append({"component": "div", "props": {"style": wrap}, "text": item["reason"]})
-        if len(names) > 1:
-            details.extend({"component": "div", "props": {"style": wrap}, "text": name} for name in names)
-        content.append({"component": "details", "props": {"class": "text-caption text-medium-emphasis mt-1"}, "content": details})
-        return {"component": "VListItem", "props": {"class": "px-0 py-3"}, "content": content}
+            if item.get("action") == "removed":
+                return "已移出", "tsc-chip tsc-chip-sm tsc-chip-info", ""
+            return "已清理", "tsc-chip tsc-chip-sm tsc-chip-success", ""
+        status = self._pending_status(item)
+        if status == "未整理完成":
+            return status, "tsc-chip tsc-chip-sm tsc-chip-warning", "tsc-c-warning"
+        if status == "已跳过":
+            return status, "tsc-chip tsc-chip-sm tsc-chip-error", "tsc-c-error"
+        if status == "可清理（预览）":
+            return status, "tsc-chip tsc-chip-sm tsc-chip-primary", "tsc-c-primary"
+        return status, "tsc-chip tsc-chip-sm", "tsc-muted"
+
+    def _record_row(self, item: dict, deleted: bool) -> dict:
+        """Render one 3-column ops row with expandable details."""
+        names = item.get("organized_names") or []
+        ignored = item.get("ignored_missing_targets") or []
+        torrent_name = item.get("name") or "名称暂不可用"
+        title = self._display_title(item)
+        status_text, chip_cls, reason_color = self._status_badge(item, deleted)
+        timestamp = item.get("time") if deleted else self._format_time(float(item["last_event"]))
+
+        mid_content: List[dict] = [
+            {"component": "div", "props": {"class": "tsc-title tsc-wrap"}, "text": title},
+            {"component": "div", "props": {"class": "tsc-sub tsc-mono tsc-wrap"},
+             "text": torrent_name if names else "暂无成功整理名称"},
+        ]
+        if not deleted:
+            status = self._pending_status(item)
+            if status in ("未整理完成", "已跳过") or (
+                status == "可清理（预览）" and item.get("reason") and item.get("reason") != "预览：符合删除条件"
+            ):
+                mid_content.append({
+                    "component": "div",
+                    "props": {"class": f"tsc-reason tsc-wrap {reason_color}".strip()},
+                    "text": item.get("reason") or "等待检查结果",
+                })
+        elif ignored:
+            mid_content.append({
+                "component": "div",
+                "props": {"style": "margin-top: 5px;"},
+                "content": [{
+                    "component": "span",
+                    "props": {"class": "tsc-chip tsc-chip-sm"},
+                    "text": f"忽略 {len(ignored)} 个缺失目标",
+                }],
+            })
+
+        detail_rows: List[dict] = [
+            {"component": "div", "props": {"class": "tsc-detail-kv"}, "content": [
+                {"component": "span", "props": {"class": "tsc-detail-k"}, "text": "种子名称"},
+                {"component": "span", "props": {"class": "tsc-mono tsc-wrap"}, "text": torrent_name},
+            ]},
+            {"component": "div", "props": {"class": "tsc-detail-kv"}, "content": [
+                {"component": "span", "props": {"class": "tsc-detail-k"}, "text": "Hash"},
+                {"component": "span", "props": {"class": "tsc-mono tsc-wrap"}, "text": item["hash"]},
+            ]},
+        ]
+        if deleted:
+            detail_rows.append({"component": "div", "props": {"class": "tsc-detail-kv"}, "content": [
+                {"component": "span", "props": {"class": "tsc-detail-k"}, "text": "处理结果"},
+                {"component": "span", "props": {"class": "tsc-wrap"},
+                 "text": item.get("message") or "已删除下载器任务及下载文件"},
+            ]})
+        if ignored:
+            detail_rows.append({"component": "div", "props": {"class": "tsc-detail-files"}, "content": [
+                {"component": "div", "props": {"class": "tsc-detail-k"},
+                 "text": f"已忽略缺失目标（{len(ignored)}）"},
+                *[{"component": "div", "props": {"class": "tsc-mono tsc-muted tsc-wrap"},
+                   "text": f"• {path}"} for path in ignored],
+            ]})
+        if names:
+            detail_rows.append({"component": "div", "props": {"class": "tsc-detail-files"}, "content": [
+                {"component": "div", "props": {"class": "tsc-detail-k"},
+                 "text": f"已整理文件（{len(names)}）"},
+                *[{"component": "div", "props": {"class": "tsc-muted tsc-wrap"},
+                   "text": f"• {name}"} for name in names],
+            ]})
+
+        summary_text = f"查看详情（{len(names)} 个文件）" if len(names) > 1 else "查看详情"
+        mid_content.append({
+            "component": "details",
+            "props": {"class": "tsc-details"},
+            "content": [
+                {"component": "summary", "text": summary_text},
+                {"component": "div", "props": {"class": "tsc-detail-box"}, "content": detail_rows},
+            ],
+        })
+
+        return {
+            "component": "div",
+            "props": {"class": "tsc-row"},
+            "content": [
+                {"component": "div", "content": [
+                    {"component": "span", "props": {"class": chip_cls}, "text": status_text},
+                ]},
+                {"component": "div", "props": {"style": "min-width: 0;"}, "content": mid_content},
+                {"component": "div", "props": {"class": "tsc-right"}, "content": [
+                    {"component": "div", "text": timestamp},
+                    {"component": "div", "props": {"style": "margin-top: 3px;"}, "text": item["downloader"]},
+                ]},
+            ],
+        }
 
     @staticmethod
     def _format_time(timestamp: float) -> str:
