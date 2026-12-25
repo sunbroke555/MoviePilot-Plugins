@@ -1021,6 +1021,52 @@ def test_hybrid_dashboard_renders_status_bar_kpis_and_pending_shortcut(runtime):
     assert "暂无待处理种子，所有已整理任务均已清理完毕" in _page_text(clean_page)
 
 
+def test_downloader_filter_hidden_for_single_downloader_and_active_for_multiple(runtime):
+    plugin, _, _ = runtime
+    plugin.save_data("history", [{
+        "downloader": "qb", "hash": "h1", "name": "Single.DL.Show",
+        "time": "2026-12-25 18:13:39", "action": "deleted",
+        "message": "已删除下载器任务及下载文件",
+        "organized_names": ["单下载器剧 - S01E01.mkv"],
+    }])
+
+    single_page = plugin.get_page()
+    assert not _nodes_with_class(single_page, "tsc-dl-filter")
+    assert len(list(_nodes(single_page, "input"))) == 2
+
+    # Configuring or having records from 2+ downloaders enables the pure-CSS filter bar.
+    plugin.init_plugin({"enabled": True, "dry_run": False, "downloaders": ["qb", "tr"]})
+    plugin.save_data("pending", [{
+        "downloader": "tr", "hash": "p1", "name": "TR.Pending.Show",
+        "last_event": time.time(), "reason": "待检查",
+        "organized_names": ["TR待处理剧 - S01E01.mkv"],
+    }])
+    multi_page = plugin.get_page()
+
+    filter_bars = _nodes_with_class(multi_page, "tsc-dl-filter")
+    assert len(filter_bars) == 1
+    filter_labels = _component_text(filter_bars, "label")
+    assert filter_labels == ["全部", "qb", "tr"]
+
+    radios = list(_nodes(multi_page, "input"))
+    dl_radios = [r for r in radios if r["props"]["name"].endswith("-dl")]
+    assert [r["props"]["value"] for r in dl_radios] == ["all", "qb", "tr"]
+    assert dl_radios[0]["props"].get("checked") is True
+
+    # Rows carry matching downloader index classes, and empty tables per downloader carry empty notice.
+    assert len(_nodes_with_class(multi_page, "tsc-dl-0")) == 1  # qb in history
+    assert len(_nodes_with_class(multi_page, "tsc-dl-1")) == 1  # tr in pending
+    text = _page_text(multi_page)
+    assert "「tr」暂无清理记录" in text
+    assert "「qb」暂无待处理种子" in text
+
+    style_text = "\n".join(_component_text(multi_page, "style"))
+    assert ".tsc-row:not(.tsc-row-head):not(.tsc-dl-0)" in style_text
+    assert ".tsc-row:not(.tsc-row-head):not(.tsc-dl-1)" in style_text
+    assert ".tsc-empty-dl-0" in style_text
+    assert ".tsc-empty-dl-1" in style_text
+
+
 def _run_button(plugin):
     buttons = [node for node in _nodes(plugin.get_page(), "VBtn")
                if node.get("text", node.get("props", {}).get("text")) == "立即执行"]

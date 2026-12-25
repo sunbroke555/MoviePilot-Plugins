@@ -31,7 +31,7 @@ class TransferSeedCleaner(_PluginBase):
     plugin_name = "整理后清理做种"
     plugin_desc = "确认整种已安全入库后，删除下载器任务和下载文件。"
     plugin_icon = "https://raw.githubusercontent.com/jxxghp/MoviePilot-Plugins/main/icons/clean.png"
-    plugin_version = "1.4.1"
+    plugin_version = "1.4.2"
     plugin_author = "sunbroke555"
     author_url = "https://github.com/sunbroke555"
     plugin_config_prefix = "transferseedcleaner_"
@@ -210,12 +210,21 @@ class TransferSeedCleaner(_PluginBase):
         last_run = self.get_data("last_run") or {}
         group = f"tsc-page-{uuid4().hex}"
         history_id, pending_id = f"{group}-history", f"{group}-pending"
+        downloaders = sorted(
+            {
+                str(item.get("downloader") or "").strip()
+                for item in (*history, *pending)
+                if item.get("downloader")
+            }
+            | set(self._downloaders)
+        )
+        filter_downloaders = downloaders if len(downloaders) > 1 else []
 
         root_content: List[dict] = [
-            {"component": "style", "text": self._page_styles(group, history_id, pending_id)},
+            {"component": "style", "text": self._page_styles(group, history_id, pending_id, filter_downloaders)},
             self._header_bar(running=running, can_run=can_run, last_run=last_run),
             self._kpi_cards(pending=pending, history=history, last_run=last_run),
-            self._record_tabs(group, history_id, pending_id, history, pending),
+            self._record_tabs(group, history_id, pending_id, history, pending, filter_downloaders),
         ]
         return [{
             "component": "div",
@@ -224,9 +233,47 @@ class TransferSeedCleaner(_PluginBase):
         }]
 
     @staticmethod
-    def _page_styles(group: str, history_id: str, pending_id: str) -> str:
+    def _page_styles(
+        group: str, history_id: str, pending_id: str, filter_downloaders: List[str] = ()
+    ) -> str:
         """Build theme-aware CSS scoped strictly to this plugin page container."""
         p = f"#{group}"
+        dl_rules = ""
+        if filter_downloaders:
+            dl_all_id = f"{group}-dl-all"
+            dl_lines = [
+                f'#{dl_all_id}:checked ~ .tsc-tab-bar label[for="{dl_all_id}"] {{\n'
+                "  background: rgba(var(--v-theme-primary), .16);\n"
+                "  color: rgb(var(--v-theme-primary));\n"
+                "  border-color: rgba(var(--v-theme-primary), .40);\n"
+                "  font-weight: 600;\n}",
+                f'#{dl_all_id}:focus-visible ~ .tsc-tab-bar label[for="{dl_all_id}"] {{\n'
+                "  outline: 2px solid rgb(var(--v-theme-primary)); outline-offset: 1px;\n}",
+            ]
+            for idx in range(len(filter_downloaders)):
+                dl_id = f"{group}-dl-{idx}"
+                dl_lines.append(
+                    f'#{dl_id}:checked ~ .tsc-tab-bar label[for="{dl_id}"] {{\n'
+                    "  background: rgba(var(--v-theme-primary), .16);\n"
+                    "  color: rgb(var(--v-theme-primary));\n"
+                    "  border-color: rgba(var(--v-theme-primary), .40);\n"
+                    "  font-weight: 600;\n}"
+                )
+                dl_lines.append(
+                    f'#{dl_id}:focus-visible ~ .tsc-tab-bar label[for="{dl_id}"] {{\n'
+                    "  outline: 2px solid rgb(var(--v-theme-primary)); outline-offset: 1px;\n}"
+                )
+                dl_lines.append(
+                    f"#{dl_id}:checked ~ .record-history .tsc-row:not(.tsc-row-head):not(.tsc-dl-{idx}),\n"
+                    f"#{dl_id}:checked ~ .record-pending .tsc-row:not(.tsc-row-head):not(.tsc-dl-{idx}) {{\n"
+                    "  display: none;\n}"
+                )
+                dl_lines.append(
+                    f"#{dl_id}:checked ~ .record-history .tsc-empty-dl-{idx},\n"
+                    f"#{dl_id}:checked ~ .record-pending .tsc-empty-dl-{idx} {{\n"
+                    "  display: block;\n}"
+                )
+            dl_rules = "\n" + "\n".join(dl_lines) + "\n"
         return f"""
 {p} {{ display: grid; gap: 14px; font-size: 13px; color: rgb(var(--v-theme-on-surface)); }}
 {p} .tsc-wrap {{ white-space: normal; overflow-wrap: anywhere; word-break: break-word; }}
@@ -284,14 +331,33 @@ class TransferSeedCleaner(_PluginBase):
   user-select: none;
 }}
 {p} .tsc-tab-bar {{
-  display: flex; gap: 6px; margin-bottom: 12px;
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+  gap: 8px; margin-bottom: 12px;
   border-bottom: 1px solid rgba(var(--v-theme-on-surface), .12);
 }}
-{p} .tsc-tab-bar label {{
+{p} .tsc-tabs-nav {{ display: flex; gap: 6px; margin-bottom: -1px; }}
+{p} .tsc-tabs-nav label {{
   display: inline-flex; align-items: center; gap: 7px;
   padding: 9px 14px; cursor: pointer; font-size: 13.5px; font-weight: 600;
   border-bottom: 2px solid transparent; color: rgba(var(--v-theme-on-surface), .62);
   user-select: none;
+}}
+{p} .tsc-dl-filter {{
+  display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding-bottom: 6px;
+}}
+{p} .tsc-dl-filter-label {{ font-size: 12px; color: rgba(var(--v-theme-on-surface), .52); }}
+{p} .tsc-dl-filter label {{
+  display: inline-flex; align-items: center; padding: 3px 10px; border-radius: 999px;
+  cursor: pointer; font-size: 12px; font-weight: 500;
+  border: 1px solid rgba(var(--v-theme-on-surface), .14);
+  color: rgba(var(--v-theme-on-surface), .68); user-select: none; transition: all .15s;
+}}
+{p} .tsc-dl-filter label:hover {{
+  border-color: rgba(var(--v-theme-primary), .35); color: rgb(var(--v-theme-primary));
+}}
+{p} .tsc-filter-empty {{
+  display: none; padding: 26px 16px; text-align: center; font-size: 13px;
+  color: rgba(var(--v-theme-on-surface), .55);
 }}
 {p} .tsc-badge {{
   font-size: 11px; padding: 1px 7px; border-radius: 999px;
@@ -362,8 +428,7 @@ class TransferSeedCleaner(_PluginBase):
   padding: 32px 16px; text-align: center; border-radius: 12px; font-size: 13px;
   color: rgba(var(--v-theme-on-surface), .55);
   border: 1px dashed rgba(var(--v-theme-on-surface), .18);
-}}
-"""
+}}{dl_rules}"""
 
     def _header_bar(self, *, running: bool, can_run: bool, last_run: dict) -> dict:
         """Render the top status chips bar and the manual execution trigger."""
@@ -469,8 +534,10 @@ class TransferSeedCleaner(_PluginBase):
     def _record_tabs(
         self, group: str, history_id: str, pending_id: str,
         history: List[dict], pending: List[dict],
+        filter_downloaders: List[str] = (),
     ) -> dict:
-        """Render pure-CSS radio tabs with an optional pending alert shortcut."""
+        """Render pure-CSS radio tabs with optional downloader filter and pending shortcut."""
+        dl_index = {dl: idx for idx, dl in enumerate(filter_downloaders)}
         content: List[dict] = [
             {"component": "input", "props": {
                 "type": "radio", "name": group, "id": history_id, "value": "history",
@@ -481,6 +548,17 @@ class TransferSeedCleaner(_PluginBase):
                 "aria-controls": f"{pending_id}-panel",
             }},
         ]
+        if filter_downloaders:
+            dl_group = f"{group}-dl"
+            content.append({"component": "input", "props": {
+                "type": "radio", "name": dl_group, "id": f"{group}-dl-all",
+                "value": "all", "checked": True,
+            }})
+            for idx, dl in enumerate(filter_downloaders):
+                content.append({"component": "input", "props": {
+                    "type": "radio", "name": dl_group, "id": f"{group}-dl-{idx}",
+                    "value": dl,
+                }})
         if pending:
             content.append({
                 "component": "div",
@@ -493,8 +571,8 @@ class TransferSeedCleaner(_PluginBase):
                 ],
             })
         pending_badge_cls = "tsc-badge tsc-badge-warn" if pending else "tsc-badge"
-        content.extend([
-            {"component": "div", "props": {"class": "tsc-tab-bar"}, "content": [
+        tab_bar_content: List[dict] = [
+            {"component": "div", "props": {"class": "tsc-tabs-nav"}, "content": [
                 {"component": "label", "props": {"for": history_id, "id": f"{history_id}-label"}, "content": [
                     {"component": "span", "text": "清理记录"},
                     {"component": "span", "props": {"class": "tsc-badge"}, "text": str(len(history))},
@@ -504,14 +582,31 @@ class TransferSeedCleaner(_PluginBase):
                     {"component": "span", "props": {"class": pending_badge_cls}, "text": str(len(pending))},
                 ]},
             ]},
+        ]
+        if filter_downloaders:
+            filter_items: List[dict] = [
+                {"component": "span", "props": {"class": "tsc-dl-filter-label"}, "text": "下载器"},
+                {"component": "label", "props": {"for": f"{group}-dl-all"}, "text": "全部"},
+            ]
+            for idx, dl in enumerate(filter_downloaders):
+                filter_items.append({
+                    "component": "label", "props": {"for": f"{group}-dl-{idx}"}, "text": dl,
+                })
+            tab_bar_content.append({
+                "component": "div",
+                "props": {"class": "tsc-dl-filter", "role": "group", "aria-label": "按下载器筛选"},
+                "content": filter_items,
+            })
+        content.extend([
+            {"component": "div", "props": {"class": "tsc-tab-bar"}, "content": tab_bar_content},
             {"component": "div", "props": {
                 "class": "record-history", "id": f"{history_id}-panel", "role": "region",
                 "aria-labelledby": f"{history_id}-label",
-            }, "content": [self._record_table(history, deleted=True)]},
+            }, "content": [self._record_table(history, deleted=True, dl_index=dl_index)]},
             {"component": "div", "props": {
                 "class": "record-pending", "id": f"{pending_id}-panel", "role": "region",
                 "aria-labelledby": f"{pending_id}-label",
-            }, "content": [self._record_table(pending, deleted=False)]},
+            }, "content": [self._record_table(pending, deleted=False, dl_index=dl_index)]},
         ])
         return {
             "component": "div",
@@ -519,7 +614,9 @@ class TransferSeedCleaner(_PluginBase):
             "content": content,
         }
 
-    def _record_table(self, items: List[dict], deleted: bool = False) -> dict:
+    def _record_table(
+        self, items: List[dict], deleted: bool = False, dl_index: Optional[Dict[str, int]] = None
+    ) -> dict:
         """Render the 3-column compact ops table."""
         if not items:
             return {
@@ -527,6 +624,7 @@ class TransferSeedCleaner(_PluginBase):
                 "props": {"class": "tsc-empty"},
                 "text": "暂无清理记录" if deleted else "暂无待处理种子，所有已整理任务均已清理完毕",
             }
+        dl_index = dl_index or {}
         rows: List[dict] = [{
             "component": "div",
             "props": {"class": "tsc-row tsc-row-head"},
@@ -536,7 +634,20 @@ class TransferSeedCleaner(_PluginBase):
                 {"component": "div", "props": {"style": "text-align: right;"}, "text": "时间与下载器"},
             ],
         }]
-        rows.extend(self._record_row(item, deleted) for item in items)
+        present_downloaders = set()
+        for item in items:
+            dl = str(item.get("downloader") or "").strip()
+            if dl:
+                present_downloaders.add(dl)
+            rows.append(self._record_row(item, deleted, dl_index.get(dl)))
+        if dl_index:
+            for dl, idx in dl_index.items():
+                if dl not in present_downloaders:
+                    rows.append({
+                        "component": "div",
+                        "props": {"class": f"tsc-filter-empty tsc-empty-dl-{idx}"},
+                        "text": f"「{dl}」暂无清理记录" if deleted else f"「{dl}」暂无待处理种子",
+                    })
         return {"component": "div", "props": {"class": "tsc-table"}, "content": rows}
 
     @staticmethod
@@ -567,7 +678,7 @@ class TransferSeedCleaner(_PluginBase):
             return status, "tsc-chip tsc-chip-sm tsc-chip-primary", "tsc-c-primary"
         return status, "tsc-chip tsc-chip-sm", "tsc-muted"
 
-    def _record_row(self, item: dict, deleted: bool) -> dict:
+    def _record_row(self, item: dict, deleted: bool, dl_idx: Optional[int] = None) -> dict:
         """Render one 3-column ops row with expandable details."""
         names = item.get("organized_names") or []
         ignored = item.get("ignored_missing_targets") or []
@@ -643,9 +754,10 @@ class TransferSeedCleaner(_PluginBase):
             ],
         })
 
+        row_cls = f"tsc-row tsc-dl-{dl_idx}" if dl_idx is not None else "tsc-row"
         return {
             "component": "div",
-            "props": {"class": "tsc-row"},
+            "props": {"class": row_cls},
             "content": [
                 {"component": "div", "content": [
                     {"component": "span", "props": {"class": chip_cls}, "text": status_text},
